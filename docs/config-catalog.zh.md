@@ -1054,6 +1054,8 @@ export interface PiAiProviderProfile {
   websocketConnectTimeoutMs?: number
   /** Maximum provider idle time while one stream read is outstanding. */
   streamIdleTimeoutMs?: number
+  /** Optional provider-scoped keep-alive, connection pool, and staged timeout transport. */
+  httpClient?: PiAiHttpClientConfig
   /**
    * Maximum base64-encoded image payload per request. When a request's
    * accumulated images exceed it, the oldest images are replaced by text
@@ -1144,6 +1146,12 @@ export interface PiAiCompatProfile {
   supportsReasoningEffort?: boolean
   /** Whether the endpoint accepts `stream_options: {include_usage: true}`; `openai-completions`. */
   supportsUsageInStreaming?: boolean
+  /**
+   * Whether streamed choices include a non-null `finish_reason`;
+   * `openai-completions`. `false` lets pi-ai infer `stop` or `toolUse` only
+   * after clean stream exhaustion; explicit reasons and failures still win.
+   */
+  supportsFinishReason?: boolean
   /** Which output-cap field the endpoint reads; `openai-completions`. */
   maxTokensField?: NonNullable<OpenAICompletionsCompat['maxTokensField']>
   /** Whether tool results must carry `name`; `openai-completions`. */
@@ -1193,6 +1201,24 @@ export interface PiAiCompatProfile {
 /** One request modality a pi-ai model may accept. */
 export type PiAiModality = Model<Api>['input'][number]
 
+/** Opt-in provider transport settings as written in one provider profile. */
+export interface PiAiHttpClientConfig {
+  /** Enable the provider-scoped Undici transport. Omission keeps legacy transport behavior. */
+  enabled?: boolean
+  /** Maximum live connections for this provider and origin. */
+  maxConnections?: number
+  /** Maximum time to establish a TCP/TLS connection. */
+  connectTimeoutMs?: number
+  /** Maximum time from dispatch until the first translated stream chunk. */
+  firstTokenTimeoutMs?: number
+  /** How long an unused pooled connection remains eligible for reuse. */
+  keepAliveTimeoutMs?: number
+  /** Reserved retry surface; phase one requires `maxRetries: 0`. */
+  retry?: PiAiHttpRetryConfig
+  /** Emit sanitized timing/pool observations through the adapter callback. */
+  debugMetrics?: boolean
+}
+
 /**
  * Selectable reasoning efforts for one model: each key is a level the model
  * offers (and selectors show), and its value is the wire spelling dispatch
@@ -1204,12 +1230,21 @@ export type PiAiModality = Model<Api>['input'][number]
 export type PiAiReasoningEfforts = Partial<Record<ModelThinkingLevel, string | null>>
 
 /** One reasoning-dispatch wire format a profile may name. */
-export type PiAiThinkingFormat = NonNullable<OpenAICompletionsCompat['thinkingFormat']>
+export type PiAiThinkingFormat = Exclude<UpstreamPiAiThinkingFormat, 'baseten'>
+
+/** Phase-one retry declaration. Values above zero are intentionally rejected. */
+export interface PiAiHttpRetryConfig {
+  /** Maximum retries after the first request. Phase one supports only zero. */
+  maxRetries?: number
+}
+
+/** Every reasoning-dispatch wire format the installed pi-ai declares. */
+type UpstreamPiAiThinkingFormat = NonNullable<OpenAICompletionsCompat['thinkingFormat']>
 ```
 
 依赖：`Api`（`@earendil-works/pi-ai`）· `CacheRetention`（`@earendil-works/pi-ai`）· `Model`（`@earendil-works/pi-ai`）· `ModelThinkingLevel`（`@earendil-works/pi-ai`）· `OpenAICompletionsCompat`（`@earendil-works/pi-ai`）· [`RetryPolicyConfig`](../packages/llm/llm/src/index.ts) · `ThinkingBudgets`（`@earendil-works/pi-ai`）· `Transport`（`@earendil-works/pi-ai`)
 
-来源：[`packages/llm/llm-pi-ai/src/config.ts:201`](../packages/llm/llm-pi-ai/src/config.ts)
+来源：[`packages/llm/llm-pi-ai/src/config.ts:211`](../packages/llm/llm-pi-ai/src/config.ts)
 
 <a id="deepseek-aidsh-llm-replay"></a>
 

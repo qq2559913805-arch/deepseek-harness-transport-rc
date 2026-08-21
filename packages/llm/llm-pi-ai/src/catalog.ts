@@ -84,32 +84,38 @@ const THINKING_LEVEL_GATE: Record<ModelThinkingLevel, true> = {
 /** Every pi-ai thinking level a profile may declare, in escalation order. */
 export const THINKING_LEVELS = Object.keys(THINKING_LEVEL_GATE) as readonly ModelThinkingLevel[]
 
-/** One reasoning-dispatch wire format a profile may name. */
-export type PiAiThinkingFormat = NonNullable<OpenAICompletionsCompat['thinkingFormat']>
+/** Every reasoning-dispatch wire format the installed pi-ai declares. */
+type UpstreamPiAiThinkingFormat = NonNullable<OpenAICompletionsCompat['thinkingFormat']>
 
 /**
  * The nameable reasoning-dispatch formats, most-reached first. The `Record`
- * key type is a drift gate: a pi-ai upgrade that adds a format (0.84 added
- * `baseten`) fails compilation here until the new format is named, so the
- * offer never silently lags the upstream set. The two `chat-template` variants
- * are nameable because {@link PiAiCompatProfile.chatTemplateKwargs} carries
- * the kwargs they dispatch through.
+ * key type is a drift gate: a pi-ai upgrade that adds a format fails
+ * compilation here until the new format is classified, so the offer never
+ * silently lags the upstream set. The two `chat-template` variants are
+ * nameable because {@link PiAiCompatProfile.chatTemplateKwargs} carries the
+ * kwargs they dispatch through. `baseten` stays withheld while its companion
+ * `chatTemplateArgs` compat field is withheld.
  */
-const THINKING_FORMAT_GATE: Record<PiAiThinkingFormat, true> = {
-  'openai': true,
-  'deepseek': true,
-  'openrouter': true,
-  'together': true,
-  'zai': true,
-  'qwen': true,
-  'chat-template': true,
-  'qwen-chat-template': true,
-  'string-thinking': true,
-  'ant-ling': true,
-}
+const THINKING_FORMAT_GATE = {
+  'openai': 'offer',
+  'deepseek': 'offer',
+  'openrouter': 'offer',
+  'together': 'offer',
+  'baseten': 'withhold',
+  'zai': 'offer',
+  'qwen': 'offer',
+  'chat-template': 'offer',
+  'qwen-chat-template': 'offer',
+  'string-thinking': 'offer',
+  'ant-ling': 'offer',
+} as const satisfies Record<UpstreamPiAiThinkingFormat, CompatDisposition>
+
+/** One reasoning-dispatch wire format a profile may name. */
+export type PiAiThinkingFormat = Exclude<UpstreamPiAiThinkingFormat, 'baseten'>
 
 /** Reasoning-dispatch wire formats a profile may name, most-reached first. */
-export const SUPPORTED_THINKING_FORMATS = Object.keys(THINKING_FORMAT_GATE) as readonly PiAiThinkingFormat[]
+export const SUPPORTED_THINKING_FORMATS = Object.entries(THINKING_FORMAT_GATE)
+  .flatMap(([format, disposition]) => disposition === 'offer' ? [format as PiAiThinkingFormat] : [])
 
 /** The output-cap field spellings pi-ai accepts. */
 export type PiAiMaxTokensField = NonNullable<OpenAICompletionsCompat['maxTokensField']>
@@ -237,6 +243,7 @@ const COMPLETIONS_COMPAT_GATE = {
   supportsDeveloperRole: 'offer',
   supportsReasoningEffort: 'offer',
   supportsUsageInStreaming: 'offer',
+  supportsFinishReason: 'offer',
   maxTokensField: 'offer',
   requiresToolResultName: 'offer',
   requiresAssistantAfterToolResult: 'offer',
@@ -244,12 +251,14 @@ const COMPLETIONS_COMPAT_GATE = {
   requiresReasoningContentOnAssistantMessages: 'offer',
   thinkingFormat: 'offer',
   chatTemplateKwargs: 'offer',
+  chatTemplateArgs: 'withhold',
   supportsStrictMode: 'offer',
   cacheControlFormat: 'offer',
   supportsLongCacheRetention: 'offer',
   openRouterRouting: 'withhold',
   vercelGatewayRouting: 'withhold',
   zaiToolStream: 'withhold',
+  supportsThinkingTokenBudget: 'withhold',
   supportsOpenAIGrammarTools: 'withhold',
   sendSessionAffinityHeaders: 'withhold',
   deferredToolsMode: 'withhold',
@@ -364,6 +373,12 @@ export interface PiAiCompatProfile {
   supportsReasoningEffort?: boolean
   /** Whether the endpoint accepts `stream_options: {include_usage: true}`; `openai-completions`. */
   supportsUsageInStreaming?: boolean
+  /**
+   * Whether streamed choices include a non-null `finish_reason`;
+   * `openai-completions`. `false` lets pi-ai infer `stop` or `toolUse` only
+   * after clean stream exhaustion; explicit reasons and failures still win.
+   */
+  supportsFinishReason?: boolean
   /** Which output-cap field the endpoint reads; `openai-completions`. */
   maxTokensField?: NonNullable<OpenAICompletionsCompat['maxTokensField']>
   /** Whether tool results must carry `name`; `openai-completions`. */
@@ -433,6 +448,15 @@ type AssertTrue<T extends true> = T
 type UpstreamCompat = OpenAICompletionsCompat & OpenAIResponsesCompat & AnthropicMessagesCompat & BedrockCompat
 
 /**
+ * Upstream types for the configurable fields. `thinkingFormat` is narrowed by
+ * its own exhaustive disposition gate because a format is usable only when
+ * its companion compat fields are configurable too.
+ */
+type ConfigurableUpstreamCompat =
+  & Omit<Pick<UpstreamCompat, OfferedCompatField>, 'thinkingFormat'>
+  & { thinkingFormat?: PiAiThinkingFormat }
+
+/**
  * Proof that each documented field carries its upstream type, not a hand-copied
  * restatement of it. The name gates above pin *which* fields exist; this pins
  * their types, in both directions because each catches a different drift. A
@@ -442,8 +466,8 @@ type UpstreamCompat = OpenAICompletionsCompat & OpenAIResponsesCompat & Anthropi
  * union would otherwise leave configuration silently behind.
  */
 export type EveryProfileFieldMatchesUpstream = AssertTrue<
-  PiAiCompatProfile extends Partial<Pick<UpstreamCompat, OfferedCompatField>>
-    ? Partial<Pick<UpstreamCompat, OfferedCompatField>> extends PiAiCompatProfile ? true : false
+  PiAiCompatProfile extends Partial<ConfigurableUpstreamCompat>
+    ? Partial<ConfigurableUpstreamCompat> extends PiAiCompatProfile ? true : false
     : false
 >
 

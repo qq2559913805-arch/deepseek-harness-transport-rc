@@ -21,6 +21,11 @@ import type { CredentialRef } from '@deepseek-ai/dsh-credentials'
 import { MAX_TIMER_DELAY_MS } from '@deepseek-ai/dsh-timeout'
 import { resolveRetryPolicy, RetryPolicySchema } from '@deepseek-ai/dsh-llm'
 import type { ResolvedRetryPolicy, RetryPolicyConfig } from '@deepseek-ai/dsh-llm'
+import type {
+  PiAiHttpClientConfig,
+  PiAiHttpRetryConfig,
+  ResolvedPiAiHttpClientConfig,
+} from './http-client.ts'
 import {
   CACHE_CONTROL_FORMATS,
   CHAT_TEMPLATE_VARS,
@@ -79,6 +84,7 @@ export type {
   PiAiReasoningEfforts,
   PiAiThinkingFormat,
 } from './catalog.ts'
+export type { PiAiHttpClientConfig, PiAiHttpRetryConfig } from './http-client.ts'
 
 /** Configuration for one pi-ai provider route; the `providers` dict key IS the route. */
 export interface PiAiProviderProfile {
@@ -156,6 +162,8 @@ export interface PiAiProviderProfile {
   websocketConnectTimeoutMs?: number
   /** Maximum provider idle time while one stream read is outstanding. */
   streamIdleTimeoutMs?: number
+  /** Optional provider-scoped keep-alive, connection pool, and staged timeout transport. */
+  httpClient?: PiAiHttpClientConfig
   /**
    * Maximum base64-encoded image payload per request. When a request's
    * accumulated images exceed it, the oldest images are replaced by text
@@ -169,7 +177,7 @@ export interface PiAiProviderProfile {
 
 /** Validated profile with its route stamped and every adapter-owned default resolved. */
 export interface ResolvedPiAiProviderProfile
-  extends Omit<PiAiProviderProfile, 'apiKeyEnv' | 'retryPolicy' | 'models' | 'displayName'> {
+  extends Omit<PiAiProviderProfile, 'apiKeyEnv' | 'retryPolicy' | 'models' | 'displayName' | 'httpClient'> {
   /** Harness route key and the `Models` collection key (the configuration dict key). */
   provider: string
   /** Resolved display name for selectors and configuration surfaces. */
@@ -178,6 +186,8 @@ export interface ResolvedPiAiProviderProfile
   apiKeyEnv?: CredentialRef
   /** Positive finite provider-idle interval after defaulting. */
   streamIdleTimeoutMs: number
+  /** Fully validated provider-scoped HTTP client, absent for legacy transport behavior. */
+  httpClient?: ResolvedPiAiHttpClientConfig
   /** Positive request-level base64 image payload bound after defaulting. */
   maxRequestImageBytes: number
   /** Immutable retry policy captured with this provider route. */
@@ -214,6 +224,20 @@ const thinkingBudgets = z.object({
   high: z.number(),
 })
 
+const httpRetry: z<PiAiHttpRetryConfig> = z.object({
+  maxRetries: z.number().step(1).min(0).default(0),
+})
+
+const httpClient: z<PiAiHttpClientConfig> = z.object({
+  enabled: z.boolean(),
+  maxConnections: z.number().step(1).min(1),
+  connectTimeoutMs: z.number().min(Number.MIN_VALUE).max(MAX_TIMER_DELAY_MS),
+  firstTokenTimeoutMs: z.number().min(Number.MIN_VALUE).max(MAX_TIMER_DELAY_MS),
+  keepAliveTimeoutMs: z.number().min(Number.MIN_VALUE).max(MAX_TIMER_DELAY_MS),
+  retry: httpRetry,
+  debugMetrics: z.boolean(),
+})
+
 /**
  * One `chat_template_kwargs` value. The `$var` member is pi-ai's placeholder
  * for a value dispatch fills from the request's thinking state, which is what
@@ -235,6 +259,7 @@ const compatProfile: z<PiAiCompatProfile> = z.object({
   supportsDeveloperRole: z.boolean(),
   supportsReasoningEffort: z.boolean(),
   supportsUsageInStreaming: z.boolean(),
+  supportsFinishReason: z.boolean(),
   maxTokensField: z.union(MAX_TOKENS_FIELDS),
   requiresToolResultName: z.boolean(),
   requiresAssistantAfterToolResult: z.boolean(),
@@ -311,6 +336,7 @@ const profile = z.object({
   timeoutMs: z.natural(),
   websocketConnectTimeoutMs: z.natural(),
   streamIdleTimeoutMs: z.number().min(Number.MIN_VALUE).max(MAX_TIMER_DELAY_MS).default(DEFAULT_STREAM_IDLE_TIMEOUT_MS),
+  httpClient,
   maxRequestImageBytes: z.number().step(1).min(1).default(DEFAULT_MAX_REQUEST_IMAGE_BYTES),
   retryPolicy: RetryPolicySchema,
 })
@@ -352,6 +378,55 @@ function rejectRemovedFields(provider: string, source: PiAiProviderProfile): voi
       + ' compose agent recovery with dsh-llm-retry',
     )
   }
+}
+
+/** Resolve only an explicitly enabled provider-scoped transport. */
+function resolveHttpClient(
+  provider: string,
+  source: PiAiHttpClientConfig | undefined,
+): ResolvedPiAiHttpClientConfig | undefined {
+  if (source?.enabled !== true) return undefined
+
+  const requiredPositiveInteger = (value: number | undefined, field: string): number => {
+    if (!Number.isSafeInteger(value) || value === undefined || value <= 0) {
+      throw new Error(`llm-pi-ai: provider "${provider}" httpClient.${field} must be a positive safe integer`)
+    }
+    return value
+  }
+  const requiredTimer = (value: number | undefined, field: string): number => {
+    if (!Number.isFinite(value) || value === undefined || value <= 0 || value > MAX_TIMER_DELAY_MS) {
+      throw new Error(
+        `llm-pi-ai: provider "${provider}" httpClient.${field} must be a positive finite number`
+        + ` no greater than ${MAX_TIMER_DELAY_MS}`,
+      )
+    }
+    return value
+  }
+
+  const maxRetries = source.retry?.maxRetries ?? 0
+  if (maxRetries !== 0) {
+    throw new Error(
+      `llm-pi-ai: provider "${provider}" httpClient.retry.maxRetries must be 0 in transport hardening phase one`,
+    )
+  }
+  return Object.freeze({
+    enabled: true,
+    maxConnections: requiredPositiveInteger(source.maxConnections, 'maxConnections'),
+    connectTimeoutMs: requiredTimer(source.connectTimeoutMs, 'connectTimeoutMs'),
+    firstTokenTimeoutMs: requiredTimer(source.firstTokenTimeoutMs, 'firstTokenTimeoutMs'),
+    keepAliveTimeoutMs: requiredTimer(source.keepAliveTimeoutMs, 'keepAliveTimeoutMs'),
+    retry: Object.freeze({ maxRetries: 0 as const }),
+    debugMetrics: source.debugMetrics ?? false,
+  })
+}
+
+/** Hardened routes default the outer recovery layer off as well as the SDK. */
+function retryPolicyFor(
+  configured: RetryPolicyConfig | undefined,
+  hardened: boolean,
+): RetryPolicyConfig | undefined {
+  if (configured !== undefined || !hardened) return configured
+  return { mode: 'normal', maxRetries: 0 }
 }
 
 /**
@@ -404,6 +479,7 @@ export function resolveProfiles(
     // always shown route keys, and a catalog route must not silently rename
     // itself on every configuration surface just because it gained a profile.
     const displayName = source.displayName ?? provider
+    const resolvedHttpClient = resolveHttpClient(provider, source.httpClient)
     const catalog = resolveRouteModels({
       provider,
       ...source.api === undefined ? {} : { api: source.api },
@@ -415,15 +491,48 @@ export function resolveProfiles(
       defaultContextWindow: source.defaultContextWindow ?? DEFAULT_CONTEXT_WINDOW,
       defaultMaxTokens: source.defaultMaxTokens ?? DEFAULT_MAX_TOKENS,
     })
-    const { apiKeyEnv, retryPolicy, models: _models, displayName: _displayName, ...rest } = source
+    if (resolvedHttpClient !== undefined) {
+      if (source.transport !== undefined && source.transport !== 'sse') {
+        throw new Error(
+          `llm-pi-ai: provider "${provider}" httpClient requires transport "sse" when transport is configured`,
+        )
+      }
+      const unsupported = catalog.models.find(model => model.api !== 'openai-completions')
+      if (unsupported !== undefined) {
+        throw new Error(
+          `llm-pi-ai: provider "${provider}" httpClient phase one supports only openai-completions;`
+          + ` model "${unsupported.id}" uses "${unsupported.api}"`,
+        )
+      }
+    }
+    const resolvedRetryPolicy = resolveRetryPolicy(
+      retryPolicyFor(source.retryPolicy, resolvedHttpClient !== undefined),
+      `llm-pi-ai: provider "${provider}" retryPolicy`,
+    )
+    if (resolvedHttpClient !== undefined
+      && (resolvedRetryPolicy.mode !== 'normal' || resolvedRetryPolicy.maxRetries !== 0)) {
+      throw new Error(
+        `llm-pi-ai: provider "${provider}" retryPolicy must use mode "normal" with maxRetries 0`
+        + ' while httpClient is enabled',
+      )
+    }
+    const {
+      apiKeyEnv,
+      retryPolicy: _retryPolicy,
+      httpClient: _httpClient,
+      models: _models,
+      displayName: _displayName,
+      ...rest
+    } = source
     resolved.set(provider, {
       ...rest,
       provider,
       displayName,
       ...apiKeyEnv === undefined ? {} : { apiKeyEnv: credentialRef(apiKeyEnv) },
       streamIdleTimeoutMs,
+      ...resolvedHttpClient === undefined ? {} : { httpClient: resolvedHttpClient },
       maxRequestImageBytes,
-      retryPolicy: resolveRetryPolicy(retryPolicy, `llm-pi-ai: provider "${provider}" retryPolicy`),
+      retryPolicy: resolvedRetryPolicy,
       ...rest.headers === undefined ? {} : { headers: { ...rest.headers } },
       ...rest.thinkingBudgets === undefined ? {} : { thinkingBudgets: { ...rest.thinkingBudgets } },
       configuredMaxTokens: catalog.configuredMaxTokens,

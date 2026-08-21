@@ -740,6 +740,26 @@ describe('mapStopReason / mapUsage', () => {
     })
   })
 
+  it('fails loud when pi-ai returns an unsupported deferred response', () => {
+    expect(mapStopReason(assistant({ stopReason: 'deferred' }))).toEqual({
+      kind: 'error',
+      failure: {
+        message: 'pi-ai returned a deferred response, which the Harness LLM seam does not support',
+        code: 'PI_AI_ERROR',
+      },
+    })
+  })
+
+  it('fails loud when pi-ai returns its in-progress state as terminal', () => {
+    expect(mapStopReason(assistant({ stopReason: 'pending' }))).toEqual({
+      kind: 'error',
+      failure: {
+        message: 'pi-ai returned a pending response as terminal',
+        code: 'PI_AI_ERROR',
+      },
+    })
+  })
+
   it('keeps a thinking-only stop successful (any block counts as content)', () => {
     expect(mapStopReason(assistant({ stopReason: 'stop', content: [{ type: 'thinking', thinking: 'mull' }] })))
       .toEqual({ kind: 'stop' })

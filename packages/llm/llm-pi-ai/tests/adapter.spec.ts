@@ -29,6 +29,15 @@ const IMAGE_REF: ImageAttachmentRef = {
   height: 1,
 }
 
+const hardenedHttpClient = {
+  enabled: true,
+  maxConnections: 2,
+  connectTimeoutMs: 1_000,
+  firstTokenTimeoutMs: 1_000,
+  keepAliveTimeoutMs: 5_000,
+  retry: { maxRetries: 0 },
+}
+
 async function harness(baseURL: string, overrides: Record<string, unknown> = {}): Promise<Context> {
   vi.stubEnv('PI_TEST_KEY', 'test-key')
   const ctx = new Context()
@@ -350,6 +359,371 @@ describe('PiAiAdapter provider routing', () => {
 
     expect(server.paths).toEqual(['/chat/completions'])
     expect(server.closedResponses).toBe(1)
+  })
+
+  it('classifies a hardened first-token timeout separately and closes the request', async () => {
+    const server = await mockServer([{ events: textEvents, delayMs: 300 }])
+    const ctx = await harness(server.url, {
+      httpClient: { ...hardenedHttpClient, firstTokenTimeoutMs: 100 },
+      streamIdleTimeoutMs: 500,
+    })
+
+    const result = await assemble(ctx, { model: 'deepseek-v4-flash', messages: [] })
+
+    expect(result.finish).toMatchObject({
+      kind: 'error', failure: { code: 'TIMEOUT', message: 'pi-ai first token timeout after 100ms' },
+    })
+    await server.responseClosed
+    expect(server.paths).toEqual(['/chat/completions'])
+  })
+
+  it('times out after POST dispatch when response headers never arrive', async () => {
+    // First request: the provider accepts the POST and then never sends
+    // response headers. Second request (after the assertions that must run
+    // before it): the same adapter must still serve normally, which proves
+    // the timed-out lease was released and the pool is not wedged.
+    const server = await mockServer([{ hold: true }, { events: textEvents }])
+    const ctx = await harness(server.url, {
+      httpClient: { ...hardenedHttpClient, firstTokenTimeoutMs: 100 },
+      streamIdleTimeoutMs: 1_000,
+    })
+
+    const result = await assemble(ctx, { model: 'deepseek-v4-flash', messages: [] })
+
+    // The provider really received the POST, exactly once, and the deadline
+    // fired while the socket was still waiting for response headers.
+    expect(server.paths).toEqual(['/chat/completions'])
+    expect(result.finish).toMatchObject({
+      kind: 'error', failure: { code: 'TIMEOUT', message: 'pi-ai first token timeout after 100ms' },
+    })
+    // The timeout aborts the in-flight request: the server observes the
+    // held response's connection close, and no retry POST ever follows.
+    await Promise.race([
+      server.responseClosed,
+      new Promise<never>((_resolve, reject) => {
+        setTimeout(() => { reject(new Error('held response did not close after first-token timeout')) }, 2_000)
+      }),
+    ])
+    expect(server.closedResponses).toBe(1)
+    expect(server.paths).toEqual(['/chat/completions'])
+
+    // Lease and pool health: a subsequent request on the same adapter
+    // completes normally instead of hanging on the abandoned socket.
+    const second = await assemble(ctx, { model: 'deepseek-v4-flash', messages: [] })
+    expect(second.message.content).toEqual([{ type: 'text', text: 'hello' }])
+    expect(server.paths).toEqual(['/chat/completions', '/chat/completions'])
+  })
+
+  it('starts the stream-idle timeout only after the first translated chunk', async () => {
+    const server = await mockServer([{ events: [
+      '{"choices":[{"delta":{"content":"hello"},"index":0,"finish_reason":null}]}',
+      '{"choices":[{"delta":{},"index":0,"finish_reason":"stop"}]}',
+      '[DONE]',
+    ], delayMs: 200 }])
+    const ctx = await harness(server.url, {
+      httpClient: hardenedHttpClient,
+      streamIdleTimeoutMs: 20,
+    })
+
+    const result = await assemble(ctx, { model: 'deepseek-v4-flash', messages: [] })
+
+    expect(result.message.content).toEqual([{ type: 'text', text: 'hello' }])
+    expect(result.finish).toMatchObject({
+      kind: 'error', failure: { code: 'TIMEOUT', message: 'pi-ai stream idle timeout after 20ms' },
+    })
+  })
+
+  it('keeps caller abort authoritative over hardened timeout classification', async () => {
+    const server = await mockServer([{ events: textEvents, delayMs: 200 }])
+    const ctx = await harness(server.url, {
+      httpClient: { ...hardenedHttpClient, firstTokenTimeoutMs: 25 },
+      streamIdleTimeoutMs: 25,
+    })
+    const controller = new AbortController()
+    const pending = assemble(ctx, {
+      model: 'deepseek-v4-flash', messages: [], signal: controller.signal,
+    })
+    setTimeout(() => { controller.abort('caller wins') }, 10)
+
+    const result = await pending
+
+    expect(result.finish).toMatchObject({ kind: 'aborted', failure: { code: 'ABORTED' } })
+  })
+
+  it('forwards a mid-stream caller abort on a hardened route and closes the request', async () => {
+    const server = await mockServer([{ events: textEvents, delayMs: 100 }])
+    const ctx = await harness(server.url, { httpClient: hardenedHttpClient })
+    const controller = new AbortController()
+    const pending = assemble(ctx, {
+      model: 'deepseek-v4-flash', messages: [], signal: controller.signal,
+    })
+    // Let the first translated block arrive, then cancel mid-stream.
+    setTimeout(() => { controller.abort('caller stopped mid-stream') }, 250)
+
+    const result = await pending
+
+    expect(result.finish).toMatchObject({ kind: 'aborted', failure: { code: 'ABORTED' } })
+    await server.responseClosed
+    expect(server.paths).toEqual(['/chat/completions'])
+  })
+
+  it('classifies a hardened caller abort landing during image conversion as ABORTED', async () => {
+    const server = await mockServer([{ events: textEvents }])
+    const attachmentId = AttachmentId(`sha256:${'a'.repeat(64)}`)
+    const ref: ImageAttachmentRef = {
+      attachmentId,
+      mediaType: 'image/png',
+      bytes: 1,
+      width: 1,
+      height: 1,
+    }
+    let release: (() => void) | undefined
+    const gate = new Promise<void>((resolve) => { release = resolve })
+    const readImage = vi.fn((_value: ImageAttachmentRef): Promise<StoredImageAttachment> =>
+      gate.then(() => ({ ref, data: Uint8Array.of(1) })))
+    class GatedAttachmentStore extends AttachmentStore {
+      readonly imageLimits: ImageAttachmentLimits = {
+        maxImageBytes: 1,
+        maxImagesPerMessage: 1,
+        maxMessageImageBytes: 1,
+        maxImagePixels: 1,
+        maxImageDimension: 2000,
+        mediaTypes: ['image/png'],
+      }
+
+      validateImage(_input: SaveImageAttachment): Promise<void> {
+        return Promise.reject(new Error('not used'))
+      }
+
+      saveImage(_input: SaveImageAttachment): Promise<ImageAttachmentRef> {
+        return Promise.reject(new Error('not used'))
+      }
+
+      readImage(value: ImageAttachmentRef): Promise<StoredImageAttachment> {
+        return readImage(value)
+      }
+    }
+
+    const ctx = new Context()
+    await ctx.plugin(LlmRuntime)
+    await ctx.plugin(LlmPiAi, {
+      providers: {
+        'image-route': {
+          apiKeyEnv: 'PI_TEST_KEY',
+          api: 'openai-completions',
+          baseURL: server.url,
+          models: [{ id: 'image-model', input: ['text', 'image'] }],
+          httpClient: hardenedHttpClient,
+        },
+      },
+    })
+    await ctx.plugin(GatedAttachmentStore)
+    const controller = new AbortController()
+    const pending = assemble(ctx, {
+      provider: 'image-route',
+      model: 'image-model',
+      messages: [createUserMessage({
+        content: [{ type: 'image', attachment: ref }],
+        source: { kind: 'plugin', plugin: 'test' },
+      })],
+      signal: controller.signal,
+    })
+    // Cancel while the conversion is awaiting the attachment read — after the
+    // pre-dispatch caller check, before the first stream read — so the read
+    // race sees an already-aborted first-token signal.
+    setTimeout(() => {
+      controller.abort('caller aborted during conversion')
+      release?.()
+    }, 10)
+
+    const result = await pending
+
+    expect(result.finish).toMatchObject({ kind: 'aborted', failure: { code: 'ABORTED' } })
+    expect(readImage).toHaveBeenCalledWith(ref)
+    expect(server.paths).toEqual([])
+  })
+
+  it('does not repeat a hardened POST after an HTTP 5xx', async () => {
+    const server = await mockServer([
+      { status: 503, body: JSON.stringify({ error: { message: 'first request failed' } }) },
+      { events: textEvents },
+    ])
+    const ctx = await harness(server.url, {
+      httpClient: { ...hardenedHttpClient, debugMetrics: true },
+    })
+
+    const result = await assemble(ctx, { model: 'deepseek-v4-flash', messages: [] })
+
+    expect(result.finish).toMatchObject({ kind: 'error', failure: { code: 'SERVER' } })
+    expect(server.paths).toEqual(['/chat/completions'])
+  })
+})
+
+describe('openai-completions finish_reason compatibility', () => {
+  const textWithoutFinish = [
+    '{"choices":[{"delta":{"content":"hello"},"index":0,"finish_reason":null}]}',
+  ]
+  const doneWithoutFinish = [...textWithoutFinish, '[DONE]']
+
+  it('keeps an explicit finish_reason authoritative when fallback is enabled', async () => {
+    const server = await mockServer([{ events: [
+      ...textWithoutFinish,
+      '{"choices":[{"delta":{},"index":0,"finish_reason":"length"}]}',
+      '[DONE]',
+    ] }])
+    const ctx = await harness(server.url, { compat: { supportsFinishReason: false } })
+
+    const result = await assemble(ctx, { model: 'deepseek-v4-flash', messages: [] })
+
+    expect(result.finish).toEqual({ kind: 'max-tokens' })
+    expect(result.message.content).toEqual([{ type: 'text', text: 'hello' }])
+  })
+
+  it('accepts DONE without finish_reason only when compat is false', async () => {
+    const server = await mockServer([{ events: doneWithoutFinish }])
+    const ctx = await harness(server.url, {
+      compat: { supportsFinishReason: true },
+      modelOverrides: {
+        'deepseek-v4-flash': { compat: { supportsFinishReason: false } },
+      },
+    })
+
+    const result = await assemble(ctx, { model: 'deepseek-v4-flash', messages: [] })
+
+    expect(result.finish).toEqual({ kind: 'stop' })
+    expect(result.message.content).toEqual([{ type: 'text', text: 'hello' }])
+  })
+
+  it('accepts physical EOF after a text delta when compat is false', async () => {
+    const server = await mockServer([{ events: textWithoutFinish }])
+    const ctx = await harness(server.url, { compat: { supportsFinishReason: false } })
+
+    const result = await assemble(ctx, { model: 'deepseek-v4-flash', messages: [] })
+
+    expect(result.finish).toEqual({ kind: 'stop' })
+    expect(result.message.content).toEqual([{ type: 'text', text: 'hello' }])
+  })
+
+  it('infers toolUse from a clean EOF after a tool delta when compat is false', async () => {
+    const server = await mockServer([{ events: [
+      '{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call-1","type":"function","function":{"name":"echo","arguments":"{\\"text\\":\\"hi\\"}"}}]},"index":0,"finish_reason":null}]}',
+      '[DONE]',
+    ] }])
+    const ctx = await harness(server.url, { compat: { supportsFinishReason: false } })
+
+    const result = await assemble(ctx, { model: 'deepseek-v4-flash', messages: [] })
+
+    expect(result.finish).toEqual({ kind: 'tool-calls' })
+    expect(result.message.content).toEqual([{
+      type: 'tool-call',
+      id: 'call-1',
+      name: 'echo',
+      arguments: '{"text":"hi"}',
+    }])
+  })
+
+  it('accepts DONE without finish_reason after a reasoning delta when compat is false', async () => {
+    const server = await mockServer([{ events: [
+      '{"choices":[{"delta":{"reasoning_content":"mull"},"index":0,"finish_reason":null}]}',
+      '[DONE]',
+    ] }])
+    const ctx = await harness(server.url, { compat: { supportsFinishReason: false } })
+
+    const result = await assemble(ctx, { model: 'deepseek-v4-flash', messages: [] })
+
+    expect(result.finish).toEqual({ kind: 'stop' })
+    expect(result.message.content).toEqual([{ type: 'reasoning', text: 'mull' }])
+  })
+
+  it.each([
+    ['omitted', {}],
+    ['true', { compat: { supportsFinishReason: true } }],
+  ])('keeps the %s setting strict', async (_label, overrides) => {
+    const server = await mockServer([{ events: doneWithoutFinish }])
+    const ctx = await harness(server.url, overrides)
+
+    const result = await assemble(ctx, { model: 'deepseek-v4-flash', messages: [] })
+
+    expect(result.finish).toMatchObject({
+      kind: 'error',
+      failure: { code: 'TRANSPORT', message: 'Stream ended without finish_reason' },
+    })
+  })
+
+  it('does not relax another provider route that omits the switch', async () => {
+    const server = await mockServer([{ events: doneWithoutFinish }])
+    const ctx = new Context()
+    await ctx.plugin(LlmRuntime)
+    await ctx.plugin(LlmPiAi, {
+      providers: {
+        'finishless-route': {
+          apiKeyEnv: 'PI_TEST_KEY',
+          api: 'openai-completions',
+          baseURL: server.url,
+          compat: { supportsFinishReason: false },
+          models: [{ id: 'shared-model' }],
+        },
+        'strict-route': {
+          apiKeyEnv: 'PI_TEST_KEY',
+          api: 'openai-completions',
+          baseURL: server.url,
+          models: [{ id: 'shared-model' }],
+        },
+      },
+    })
+
+    const result = await assemble(ctx, {
+      provider: 'strict-route', model: 'shared-model', messages: [],
+    })
+
+    expect(result.finish).toMatchObject({ kind: 'error', failure: { code: 'TRANSPORT' } })
+  })
+
+  it('rejects an empty natural completion after fallback', async () => {
+    const server = await mockServer([{ events: ['[DONE]'] }])
+    const ctx = await harness(server.url, { compat: { supportsFinishReason: false } })
+
+    const result = await assemble(ctx, { model: 'deepseek-v4-flash', messages: [] })
+
+    expect(result.finish).toMatchObject({ kind: 'error', failure: { code: 'EMPTY_RESPONSE' } })
+  })
+
+  it('keeps caller abort authoritative when fallback is enabled', async () => {
+    const server = await mockServer([{ events: doneWithoutFinish, delayMs: 100 }])
+    const ctx = await harness(server.url, { compat: { supportsFinishReason: false } })
+    const controller = new AbortController()
+    const pending = assemble(ctx, {
+      model: 'deepseek-v4-flash', messages: [], signal: controller.signal,
+    })
+    setTimeout(() => { controller.abort('cancelled finishless stream') }, 10)
+
+    const result = await pending
+
+    expect(result.finish.kind).toBe('aborted')
+  })
+
+  it('keeps the idle timeout authoritative when fallback is enabled', async () => {
+    const server = await mockServer([{ events: doneWithoutFinish, delayMs: 100 }])
+    const ctx = await harness(server.url, {
+      compat: { supportsFinishReason: false },
+      streamIdleTimeoutMs: 20,
+    })
+
+    const result = await assemble(ctx, { model: 'deepseek-v4-flash', messages: [] })
+
+    expect(result.finish).toMatchObject({ kind: 'error', failure: { code: 'TIMEOUT' } })
+  })
+
+  it('keeps provider errors authoritative when fallback is enabled', async () => {
+    const server = await mockServer([{
+      status: 503,
+      body: '{"error":{"message":"upstream failed"}}',
+    }])
+    const ctx = await harness(server.url, { compat: { supportsFinishReason: false } })
+
+    const result = await assemble(ctx, { model: 'deepseek-v4-flash', messages: [] })
+
+    expect(result.finish).toMatchObject({ kind: 'error', failure: { code: 'SERVER' } })
   })
 })
 
@@ -938,6 +1312,34 @@ describe('abort wiring', () => {
     setTimeout(() => { controller.abort('stopped during stream') }, 10)
     const result = await resultPromise
     expect(result.finish.kind).toBe('aborted')
+  })
+
+  it('classifies a caller abort that lands after an in-stream error as ABORTED', async () => {
+    // A 503 arrives as an in-stream error event: the first translated chunk is
+    // `usage`, and the deadline is still outstanding. A caller abort that
+    // lands while the consumer holds that chunk must win the next read — the
+    // already-aborted first-token signal is checked before the race.
+    const server = await mockServer([
+      { status: 503, body: JSON.stringify({ error: { message: 'expected mock failure' } }) },
+    ])
+    const adapter = adapterOf({
+      deepseek: { apiKeyEnv: 'PI_TEST_KEY', baseURL: server.url, httpClient: hardenedHttpClient },
+    })
+    const controller = new AbortController()
+    const drain = async (): Promise<void> => {
+      try {
+        for await (const chunk of adapter.stream({
+          provider: 'deepseek', model: 'deepseek-v4-flash', messages: [], signal: controller.signal,
+        })) {
+          if (chunk.type === 'usage') controller.abort('caller aborted after the in-stream error')
+        }
+      } finally {
+        await adapter.close()
+      }
+    }
+
+    await expect(drain()).rejects.toMatchObject({ code: 'ABORTED' })
+    expect(server.paths).toEqual(['/chat/completions'])
   })
 
   it('aborts upstream when a consumer stops early', async () => {

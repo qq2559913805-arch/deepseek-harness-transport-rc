@@ -1,0 +1,6 @@
+# Bilingual-pair consistency record (docs/i18n/README.md): the git blob hash of each
+# side as of the last confirmed-consistent state. Both languages carry equal authority;
+# after editing either side, bring the other along and re-record with:
+#   pnpm run verify-translation-pairing --write .agents/notes/implemented/architecture/2026-08-20-pi-ai-provider-scoped-transport-hardening.md
+2026-08-20-pi-ai-provider-scoped-transport-hardening.md: 18905ef03be7ced16233d7d4d4c1c2edd03ef1d1
+2026-08-20-pi-ai-provider-scoped-transport-hardening.zh.md: 57b45ea7b42f9247049038e98bc7f371de4f6d7c

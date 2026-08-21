@@ -42,8 +42,9 @@
     "@deepseek-ai/cordis": "workspace:^"
   },
   "dependencies": {
-    "@earendil-works/pi-ai": "^0.82.1",
-    "@deepseek-ai/schemastery": "workspace:^"
+    "@earendil-works/pi-ai": "^0.84.1",
+    "@deepseek-ai/schemastery": "workspace:^",
+    "undici": "7.28.0"
   },
   "devDependencies": {
     "@deepseek-ai/dsh-attachment": "workspace:^",

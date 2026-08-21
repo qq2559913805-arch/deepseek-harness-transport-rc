@@ -32,6 +32,12 @@ const truncatedToolCallEvents = [
   '[DONE]',
 ]
 
+/** A complete local response from a gateway that omits every finish_reason. */
+const finishlessTextEvents = [
+  '{"choices":[{"delta":{"content":"hello"},"index":0,"finish_reason":null}]}',
+  '[DONE]',
+]
+
 let root: string | undefined
 let context: Context | undefined
 
@@ -121,6 +127,32 @@ describe('llm-pi-ai real dormant composition', () => {
     const result = await assemble(ctx, { provider: 'deepseek', model: 'deepseek-v4-flash', messages: [] })
     expect(result.message.content).toEqual([{ type: 'text', text: 'hello' }])
     expect(server.headers[0]?.authorization).toBe('Bearer key-from-store')
+  })
+
+  it('carries supportsFinishReason false from the settings file to pi-ai stream completion', async () => {
+    vi.stubEnv('PI_COMPOSITION_KEY', '')
+    const server = await mockServer([{ events: finishlessTextEvents }])
+    const { ctx, settingsPath } = await loadComposition()
+    await writeFile(settingsPath, [
+      'llm-pi-ai:',
+      '  providers:',
+      '    deepseek:',
+      '      apiKeyEnv: PI_COMPOSITION_KEY',
+      `      baseURL: ${server.url}`,
+      '      compat:',
+      '        supportsFinishReason: false',
+      '',
+    ].join('\n'))
+    await vi.waitFor(() => {
+      expect(ctx.llm.listProviders().map(provider => provider.id)).toEqual(['deepseek'])
+    }, { timeout: 5000 })
+
+    const result = await assemble(ctx, {
+      provider: 'deepseek', model: 'deepseek-v4-flash', messages: [],
+    })
+
+    expect(result.finish).toEqual({ kind: 'stop' })
+    expect(result.message.content).toEqual([{ type: 'text', text: 'hello' }])
   })
 
   it('continues natively after max-token assembly drops a tool call, with pruned replay metadata', async () => {

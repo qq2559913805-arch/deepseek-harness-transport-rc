@@ -12,9 +12,13 @@ pi-ai 依据提供方 id 与 baseURL 决定每个请求的形状——系统提�
 
 硬写这个字段比不支持更糟。schemastery 会放行未知键，而解析只读取两个名字，于是 `compat: {supportsDeveloperRole: false}` 通过校验、落盘，随后被丢弃：运维看到的是一次被接受的写入和一个毫无变化的故障。`maxTokensField` 带着同一缺陷、却有更大的波及面，因为它塑造每一个请求，而不只是推理模型的请求。
 
+响应终止存在方向相反的兼容缺口。有些 OpenAI 兼容端点会以 `[DONE]` 或物理 EOF 结束一条已有有效内容的流，却始终不发送非 null 的 `finish_reason`；pi-ai 会在已经发出 assistant delta 之后把这种形状判作传输截断。对于承诺终止字段的端点，严格默认是必要的，但此前没有路由级或模型级声明可以描述那些刻意省略该字段的端点。
+
 ## Decision
 
-每个 pi-ai compat 类型一张漂移门禁——以 `Record<keyof OpenAICompletionsCompat | …, CompatDisposition>` 为键——把每一个上游字段分类为 `offer` 或 `withhold`。去重后三十个字段，开放二十个。分界线在于私有 URL 能推出什么：凡是无法从未识别端点推断的，部署方必须能够说出口；而 pi-ai 已安装 catalog 为具名厂商设定的字段保持扣留，因为伸手去够 `openRouterRouting` 或 `deferredToolsMode` 的路由，本就是一条应当以该厂商命名、并继承其值的 catalog 路由。
+每个 pi-ai compat 类型一张漂移门禁——以 `Record<keyof OpenAICompletionsCompat | …, CompatDisposition>` 为键——把每一个上游字段分类为 `offer` 或 `withhold`。去重后三十三个字段，开放二十一个。分界线在于私有 URL 能推出什么：凡是无法从未识别端点推断的，部署方必须能够说出口；而 pi-ai 已安装 catalog 为具名厂商设定的字段保持扣留，因为伸手去够 `openRouterRouting` 或 `deferredToolsMode` 的路由，本就是一条应当以该厂商命名、并继承其值的 catalog 路由。思考格式门禁采用同一套分类规则：只要配套的 `chatTemplateArgs` 字段仍被扣留，`baseten` 就一并扣留。
+
+`supportsFinishReason` 只对 `openai-completions` 开放。省略或设为 `true` 会保留 pi-ai 的严格默认；显式 `false` 才允许 pi-ai 0.84.1 仅在流自然耗尽后推断 `stop` 或 `toolUse`。非 null 的结束原因会先于该回退应用，而取消、提供方错误或解析器错误会在产生成功终止事件前被拒绝。对于在 pi-ai 的惰性认证准备开始前就已取消的请求，适配器会直接终止，因为通用的准备错误包装器无法保留调用方取消分类；活动中的取消与空闲超时仍走其既有失败路径。Harness 组装保留最终的空输出门禁，因此没有内容的无结束原因流不会变成一条成功的空 assistant 消息。
 
 `PiAiCompatProfile` 保持为带逐字段 JSDoc 的显式 interface——它是配置界面所渲染、也是 `docs/config-catalog.md` 所粘贴的东西——并由一个作用在对称差上的类型级 `AssertNever` 证明它恰好命名了开放集。schemastery schema 声明为 `z<PiAiCompatProfile>`，而使这条标注在两个方向上都真正吃劲的是 `exactOptionalPropertyTypes`，于是四个面互锁：上游新增字段、门禁漏一条、interface 忘记一个字段、schema 少一个键，都会在编译期失败。字段的**类型**派生自上游而非重述，另有一条证明把 profile 钉为可赋值给上游 compat 类型，因此被拓宽的值并集不会悄悄收窄配置所接受的范围——否则物化处对 `ModelCompat` 的强转会把它洗掉。
 
@@ -45,6 +49,7 @@ pi-ai 依据提供方 id 与 baseURL 决定每个请求的形状——系统提�
 ## Consequences
 
 - 拒绝 `developer` 角色、`max_completion_tokens`、`store`、`stream_options` 或 `strict` 的 OpenAI 兼容网关，如今属于配置问题而非无法接入的提供方；拒绝 `temperature` 或工具 `cache_control` 的 Anthropic 兼容网关同理。
+- 刻意省略 `finish_reason` 的 OpenAI 兼容网关可以按路由或模型选择干净耗尽推断；所有未切换的路由仍保持严格，显式结束原因、空输出、取消、超时与提供方错误各自保留原有结果。按路由的 keep-alive、连接上限与分阶段超时是另一项 opt-in，归属[提供方作用域传输加固](../architecture/2026-08-20-pi-ai-provider-scoped-transport-hardening.md)。
 - pi-ai 升级新增 compat 字段会使构建失败，直到有人为它做出分类——`chatTemplateKwargs` 与那两个 `chat-template` 格式正是因此不再是一项长期例外。
 - 未知 compat 键并入了其余所有配置错误的失败模型。相对此前静默丢弃的改善程度受 settings seam 限制：外部文件编辑仍会保留其上一个有效值并告警，因此运维拿到的信号是一次重启，而不是那次写入。
 - **搁置而非解决：** 改指 `api` 且完全未配置 compat 的路由，会经模型字面量的 `...base` 展开保留已安装条目的 `compat`，且形状属于**另一个**协议。多个 compat 类型共有的字段（`supportsLongCacheRetention`、`sendSessionAffinityHeaders`）因而会跨协议串味。它早于本面存在——其所依附的提前返回本就在那里——留给独立的一次改动处理。

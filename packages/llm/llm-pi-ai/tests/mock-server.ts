@@ -32,6 +32,11 @@ export async function mockServer(script: {
   body?: string
   delayMs?: number
   headers?: Record<string, string>
+  /**
+   * Receive the full POST and then keep the connection open without ever
+   * sending response headers — the provider that never answers.
+   */
+  hold?: boolean
 }[]): Promise<MockServer> {
   const paths: string[] = []
   const requests: unknown[] = []
@@ -50,6 +55,9 @@ export async function mockServer(script: {
       requests.push(body.length === 0 ? undefined : JSON.parse(body))
       headers.push(request.headers)
       const behavior = script.shift() ?? { status: 500, body: 'script exhausted' }
+      // A held request is recorded above and then left unanswered: the socket
+      // stays open and no response headers ever go out.
+      if (behavior.hold === true) return
       if (behavior.status !== undefined && behavior.status !== 200) {
         response.writeHead(behavior.status, { 'content-type': 'application/json', ...behavior.headers })
         response.end(behavior.body ?? '{}')

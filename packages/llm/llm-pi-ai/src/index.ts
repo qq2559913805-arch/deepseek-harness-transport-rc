@@ -71,6 +71,8 @@ export type { PiAiAdapterOptions } from './adapter.ts'
 export { Config } from './config.ts'
 export type {
   PiAiCompatProfile,
+  PiAiHttpClientConfig,
+  PiAiHttpRetryConfig,
   PiAiModality,
   PiAiModelOverride,
   PiAiModelProfile,
@@ -207,7 +209,11 @@ export function apply(ctx: Context, config: Config): void {
         + ` sending that message as provider-neutral content (${reason})`,
       )
     },
+    onTransportMetric: (metric) => {
+      ctx.logger.debug(`llm-pi-ai transport ${JSON.stringify(metric)}`)
+    },
   })
+  ctx.effect(() => async () => { await adapter.close() }, 'llm-pi-ai: provider HTTP clients')
   // The full installed catalog is configurable from the moment the plugin
   // mounts — dormant or not — so configuration surfaces can offer every
   // pi-ai provider before any route exists. Hand-declared routes join it as
